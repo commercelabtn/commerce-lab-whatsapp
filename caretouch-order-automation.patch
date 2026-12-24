@@ -1,0 +1,563 @@
+diff --git a/.env.example b/.env.example
+index a5d3237..989cbaa 100644
+--- a/.env.example
++++ b/.env.example
+@@ -148,3 +148,10 @@ NEXT_PUBLIC_APP_LOCALE=en
+ # operator intentionally runs an Ollama, vLLM, or similar service on a
+ # private network reachable by this app. This must never be user-controlled.
+ # AI_PROVIDER_ALLOWED_PRIVATE_HOSTS=127.0.0.1,ollama.internal
++
++# Commerce Lab CareTouch order automation. Off until the separate Fabula
++# database, connected number, approved Utility template and cron are verified.
++CARETOUCH_AUTOMATION_ENABLED=false
++# CARETOUCH_ACCOUNT_ID=<Fabula account UUID>
++CARETOUCH_ORDER_TEMPLATE=caretouch_order_received
++CARETOUCH_ORDER_TEMPLATE_LANGUAGE=ar
+diff --git a/docs/caretouch-orders.md b/docs/caretouch-orders.md
+new file mode 100644
+index 0000000..8cb9a98
+--- /dev/null
++++ b/docs/caretouch-orders.md
+@@ -0,0 +1,71 @@
++# CareTouch order acknowledgement through Fabula
++
++Status: implementation candidate; not deployed or connected to a live number.
++
++New CareTouch landing-page order → Commerce Lab CRM durable outbox →
++Fabula `/api/v1/caretouch/orders` → approved WhatsApp Utility template.
++Loulou Kids is excluded. No CRM stock, order status or courier actions occur.
++Fabula remains the messaging application and owns the WhatsApp conversation.
++
++## Activation requirements
++
++1. Deploy this Fabula fork with a **separate Supabase project**. Apply the
++   upstream migrations in order, including `075_caretouch_order_jobs.sql`.
++2. Connect the existing WhatsApp Business number through eligible Meta
++   Coexistence onboarding to retain phone-app access. This fork's manual
++   token settings do not provide Coexistence onboarding. Provider eligibility,
++   Meta assets and live phone verification still need to be completed.
++   Do not register/migrate the existing number as a replacement for Coexistence.
++3. Submit and obtain approval for Utility template `caretouch_order_received`,
++   language `ar`, with the four body variables below. Sync templates into Fabula.
++4. Set `CARETOUCH_ACCOUNT_ID` to the intended Fabula account UUID and set
++   `CARETOUCH_AUTOMATION_ENABLED=true` only after an authorized test.
++5. Create an account-scoped API key granting **only** `caretouch:orders`.
++   Configure its secret in CRM's Fabula settings. Never put keys in Git.
++6. Apply CRM migration `0040_caretouch_fabula.sql` and publish the reviewed
++   CRM/checkout changes. The checkout's optional, unchecked WhatsApp opt-in
++   is passed as `whatsapp_opt_in`; orders without it are not messaged.
++7. Schedule the existing Fabula automation cron every minute with its
++   `x-cron-secret` authentication header. CRM forwards after checkout and
++   retries due transport jobs on authenticated CRM reads or an admin queue run.
++   For retries while nobody uses CRM, add an authenticated scheduled CRM run;
++   that unattended path has not yet been provisioned.
++
++## Template draft — subject to Meta approval
++
++> عسلامة {{1}}، طلبك CareTouch رقم {{2}} وصلنا ✅
++> الكمية: {{3}}
++> المجموع مع التوصيل: {{4}}
++> باش نكلموك لتأكيد التفاصيل. كان تحب تصلّح حاجة، جاوبنا هنا.
++
++Variables: customer name, CRM order reference, total piece quantity,
++total including delivery formatted to three decimals in DT.
++This acknowledges receipt; it does not claim that the order is confirmed.
++
++## Delivery semantics
++
++- Only the configured Fabula account and the dedicated API scope can ingest.
++- Events must name the exact CareTouch landing URL and include checkout opt-in.
++- CRM excludes duplicates, spam flags and historical recovery submissions.
++- Inserting the CRM outbox record is atomic with order creation.
++- Retries reuse the immutable order ID and payload. Fabula reserves a unique
++  `(account_id, order_id)` record before dispatch; changed contents return 409.
++- Fabula claims a queued job atomically. Overlapping processors cannot send it twice.
++- Queued orders expire after one hour to avoid sending obsolete acknowledgements.
++- A timeout or crash after dispatch starts is **uncertain**, never automatically
++  sent again. An interrupted processing job becomes uncertain after five minutes.
++  Review the Fabula inbox and provider receipts before any manual follow-up.
++- CRM `accepted` means Fabula durably received the event. Fabula `accepted`
++  means Meta returned a message ID; delivery/read states live on the message.
++- Historical orders are not backfilled when activation is enabled.
++
++## Validation
++
++Targeted tests cover unrelated brands, missing consent, expiration, changed
++recipient under the same ID, duplicate deliveries, concurrent claims and
++uncertain sends. Tests use mocked providers; they do not prove live delivery,
++Meta eligibility, approved templates or production database migrations.
++
++Before activation, use the owner's authorized test recipient: submit one
++CareTouch order with consent, replay that same event, verify one Meta message,
++verify the CRM order remains new, then test a Loulou order and a consent refusal.
+diff --git a/src/app/api/automations/cron/route.ts b/src/app/api/automations/cron/route.ts
+index c24ef34..2e6c3a9 100644
+--- a/src/app/api/automations/cron/route.ts
++++ b/src/app/api/automations/cron/route.ts
+@@ -1,5 +1,7 @@
+ import { timingSafeEqual } from 'node:crypto'
+ import { NextResponse } from 'next/server'
++import { runCareTouchOrders } from '@/lib/caretouch/order-jobs'
++import { supabaseAdmin } from '@/lib/flows/admin-client'
+ import { loadDueExecutions } from '@/lib/automations/due-executions'
+ import {
+   claimPendingExecution,
+@@ -38,6 +40,7 @@ export async function GET(request: Request) {
+   // Close out wait_for_reply runs whose 24h reply window lapsed. The
+   // webhook already refuses to resume them; this just settles their
+   // status and explains the outcome on the log.
++  await runCareTouchOrders(supabaseAdmin())
+   const expired = await expireAwaitingReplies()
+   const requeued = await requeueStalledExecutions()
+ 
+diff --git a/src/app/api/v1/caretouch/orders/route.ts b/src/app/api/v1/caretouch/orders/route.ts
+new file mode 100644
+index 0000000..b6d2dee
+--- /dev/null
++++ b/src/app/api/v1/caretouch/orders/route.ts
+@@ -0,0 +1,28 @@
++import { after } from 'next/server';
++import { requireApiKey } from '@/lib/auth/api-context';
++import { fail, ok, toApiErrorResponse } from '@/lib/api/v1/respond';
++import { parseCareTouchOrder } from '@/lib/caretouch/order-event';
++import { careTouchSettings, enqueueCareTouchOrder, runCareTouchOrders } from '@/lib/caretouch/order-jobs';
++
++export async function POST(request: Request) {
++  try {
++    const ctx = await requireApiKey(request, 'caretouch:orders');
++    const settings = careTouchSettings();
++    if (!settings.enabled) return fail('unavailable', 'CareTouch automation is not enabled', 503);
++    if (ctx.accountId !== settings.accountId) return fail('forbidden', 'Wrong CareTouch account', 403);
++    const raw = await request.text();
++    if (raw.length > 6000) return fail('bad_request', 'Order payload too large', 413);
++    let order;
++    try { order = parseCareTouchOrder(JSON.parse(raw)); }
++    catch { return fail('bad_request', 'Invalid CareTouch order or missing WhatsApp opt-in', 400); }
++    let receipt;
++    try { receipt = await enqueueCareTouchOrder(ctx.supabase, ctx.accountId, order); }
++    catch (error) {
++      return error instanceof Error && error.message.includes('different contents')
++        ? fail('bad_request', 'Order ID already has different contents', 409)
++        : fail('unavailable', 'Order queue unavailable', 503);
++    }
++    after(async () => { await runCareTouchOrders(ctx.supabase); });
++    return ok(receipt, 202);
++  } catch (error) { return toApiErrorResponse(error); }
++}
+diff --git a/src/lib/api-keys/scopes.ts b/src/lib/api-keys/scopes.ts
+index 62c1257..1d78548 100644
+--- a/src/lib/api-keys/scopes.ts
++++ b/src/lib/api-keys/scopes.ts
+@@ -14,6 +14,7 @@
+ // ============================================================
+ 
+ export const API_SCOPES = [
++  'caretouch:orders',
+   'messages:send',
+   'messages:read',
+   'contacts:read',
+@@ -27,6 +28,7 @@ export type ApiScope = (typeof API_SCOPES)[number];
+ 
+ /** Human-readable descriptions, surfaced in the key-creation UI. */
+ export const SCOPE_DESCRIPTIONS: Record<ApiScope, string> = {
++  'caretouch:orders': 'Queue CareTouch order acknowledgements only',
+   'messages:send': 'Send WhatsApp messages',
+   'messages:read': 'Read messages and their delivery status',
+   'contacts:read': 'List and read contacts',
+diff --git a/src/lib/caretouch/order-event.ts b/src/lib/caretouch/order-event.ts
+new file mode 100644
+index 0000000..d6b6668
+--- /dev/null
++++ b/src/lib/caretouch/order-event.ts
+@@ -0,0 +1,47 @@
++export interface CareTouchOrderEvent {
++  order_id: string;
++  order_number: string;
++  brand: 'caretouch';
++  landing_page: 'https://carecomb-tunisia.lovable.app/';
++  created_at: string;
++  customer: { name: string; phone: string };
++  quantity: number;
++  total_millimes: number;
++  currency: 'TND';
++  whatsapp_opt_in: { granted: true; recorded_at: string; source: 'caretouch_checkout' };
++}
++
++// Reject unrelated brands, recovered historical orders and missing opt-in.
++// Fixed template arguments prevent this restricted endpoint becoming a bulk sender.
++export function parseCareTouchOrder(input: unknown, now = Date.now()): CareTouchOrderEvent {
++  const b = input as CareTouchOrderEvent;
++  const created = Date.parse(b?.created_at);
++  const consent = Date.parse(b?.whatsapp_opt_in?.recorded_at);
++  if (!b || b.brand !== 'caretouch' || b.currency !== 'TND' ||
++      b.landing_page !== 'https://carecomb-tunisia.lovable.app/' ||
++      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(b.order_id) ||
++      typeof b.order_number !== 'string' || !b.order_number.trim() || b.order_number.length > 80 ||
++      typeof b.customer?.name !== 'string' || !b.customer.name.trim() || b.customer.name.length > 120 ||
++      !/^\+216[2-9]\d{7}$/.test(b.customer?.phone) ||
++      !Number.isInteger(b.quantity) || b.quantity < 1 || b.quantity > 10 ||
++      !Number.isSafeInteger(b.total_millimes) || b.total_millimes <= 0 || b.total_millimes > 10000000 ||
++      !Number.isFinite(created) || created > now + 300000 || created < now - 86400000 ||
++      b.whatsapp_opt_in?.granted !== true || b.whatsapp_opt_in.source !== 'caretouch_checkout' ||
++      !Number.isFinite(consent) || Math.abs(consent - created) > 300000) {
++    throw new Error('Invalid CareTouch order or missing checkout WhatsApp opt-in');
++  }
++  // Reconstruct in a stable order; discard any caller-supplied template or arbitrary text.
++  return {
++    order_id: b.order_id.toLowerCase(), order_number: b.order_number.trim(),
++    brand: 'caretouch', landing_page: 'https://carecomb-tunisia.lovable.app/',
++    created_at: new Date(created).toISOString(),
++    customer: { name: b.customer.name.trim(), phone: b.customer.phone },
++    quantity: b.quantity, total_millimes: b.total_millimes, currency: 'TND',
++    whatsapp_opt_in: { granted: true, recorded_at: new Date(consent).toISOString(), source: 'caretouch_checkout' },
++  };
++}
++
++export function templateArguments(order: CareTouchOrderEvent): string[] {
++  return [order.customer.name, order.order_number, String(order.quantity),
++    (order.total_millimes / 1000).toFixed(3) + ' DT'];
++}
+diff --git a/src/lib/caretouch/order-jobs.test.ts b/src/lib/caretouch/order-jobs.test.ts
+new file mode 100644
+index 0000000..757f7bb
+--- /dev/null
++++ b/src/lib/caretouch/order-jobs.test.ts
+@@ -0,0 +1,93 @@
++import { beforeEach, describe, expect, it, vi } from 'vitest';
++import type { SupabaseClient } from '@supabase/supabase-js';
++import { parseCareTouchOrder, templateArguments } from './order-event';
++import { enqueueCareTouchOrder, runCareTouchOrders } from './order-jobs';
++
++const mocks = vi.hoisted(() => ({ send: vi.fn(), resolve: vi.fn() }));
++vi.mock('@/lib/whatsapp/send-message', () => ({ sendMessageToConversation: mocks.send }));
++vi.mock('@/lib/whatsapp/resolve-conversation', () => ({ resolveConversationByPhone: mocks.resolve }));
++
++const account = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
++function event() { return parseCareTouchOrder({
++  order_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', order_number: 'CT-123',
++  brand: 'caretouch', landing_page: 'https://carecomb-tunisia.lovable.app/',
++  created_at: new Date().toISOString(), customer: { name: 'Test customer', phone: '+21629999888' },
++  quantity: 2, total_millimes: 53800, currency: 'TND',
++  whatsapp_opt_in: { granted: true, recorded_at: new Date().toISOString(), source: 'caretouch_checkout' },
++}); }
++
++// In-memory Supabase-shaped adapter exercises state claims and tenant filters.
++function database() {
++  const jobs: Record<string, unknown>[] = [];
++  let approved = true;
++  return { jobs, setApproved(value: boolean) { approved = value; }, db: {
++    from(table: string) {
++      let operation = 'select', values: Record<string, unknown> = {}, single = false;
++      const filters: ((r: Record<string, unknown>) => boolean)[] = [];
++      const q = {
++        insert(v: Record<string, unknown>) { operation = 'insert'; values = v; return q; },
++        update(v: Record<string, unknown>) { operation = 'update'; values = v; return q; },
++        select() { return q; }, eq(k: string, v: unknown) { filters.push(r => r[k] === v); return q; },
++        lt(k: string, v: string) { filters.push(r => String(r[k]) < v); return q; },
++        order() { return q; }, limit() { return q; },
++        single() { single = true; return q; }, maybeSingle() { single = true; return q; },
++        then(resolve: (r: unknown) => unknown) {
++          if (table === 'message_templates') return Promise.resolve(resolve({ data: { status: approved ? 'APPROVED' : 'PENDING', category: 'Utility', body_text: '{{1}} {{2}} {{3}} {{4}}' }, error: null }));
++          if (operation === 'insert') {
++            if (jobs.some(r => r.account_id === values.account_id && r.order_id === values.order_id)) return Promise.resolve(resolve({ data: null, error: { code: '23505' } }));
++            const row = { status: 'queued', ...values }; jobs.push(row);
++            return Promise.resolve(resolve({ data: row, error: null }));
++          }
++          const rows = jobs.filter(r => filters.every(f => f(r)));
++          if (operation === 'update') rows.forEach(r => Object.assign(r, values));
++          return Promise.resolve(resolve({ data: single ? rows[0] || null : rows, error: null }));
++        },
++      }; return q;
++    },
++  } as unknown as SupabaseClient };
++}
++
++beforeEach(() => {
++  vi.stubEnv('CARETOUCH_AUTOMATION_ENABLED', 'true'); vi.stubEnv('CARETOUCH_ACCOUNT_ID', account);
++  vi.stubEnv('CARETOUCH_ORDER_TEMPLATE', 'caretouch_order_received');
++  vi.stubEnv('CARETOUCH_ORDER_TEMPLATE_LANGUAGE', 'ar');
++  mocks.send.mockReset().mockResolvedValue({ messageId: 'm1', whatsappMessageId: 'wamid.1' });
++  mocks.resolve.mockReset().mockResolvedValue({ conversationId: 'c1' });
++});
++
++describe('CareTouch order automation', () => {
++  it('rejects other brands, old orders, invalid phones and missing opt-in', () => {
++    const good = event();
++    for (const patch of [{ brand: 'loulou' }, { whatsapp_opt_in: undefined },
++      { created_at: '2020-01-01T00:00:00Z' }, { customer: { name: 'Test', phone: '+33123456789' } }]) {
++      expect(() => parseCareTouchOrder({ ...good, ...patch })).toThrow();
++    }
++    expect(templateArguments(good)).toEqual(['Test customer', 'CT-123', '2', '53.800 DT']);
++  });
++  it('reserves one job and sends once under concurrent workers and duplicate delivery', async () => {
++    const { db, jobs } = database(); const order = event();
++    await enqueueCareTouchOrder(db, account, order);
++    expect((await enqueueCareTouchOrder(db, account, order)).duplicate).toBe(true);
++    await Promise.all([runCareTouchOrders(db), runCareTouchOrders(db)]);
++    expect(mocks.send).toHaveBeenCalledTimes(1); expect(jobs[0].status).toBe('accepted');
++    await runCareTouchOrders(db); expect(mocks.send).toHaveBeenCalledTimes(1);
++  });
++  it('rejects reuse of an order ID with a different recipient', async () => {
++    const { db } = database(); const order = event(); await enqueueCareTouchOrder(db, account, order);
++    await expect(enqueueCareTouchOrder(db, account, { ...order, customer: { ...order.customer, phone: '+21628888777' } })).rejects.toThrow('different contents');
++  });
++  it('quarantines ambiguous sends and never resends them', async () => {
++    const { db, jobs } = database(); await enqueueCareTouchOrder(db, account, event());
++    mocks.send.mockRejectedValue(new Error('timeout after Meta accepted'));
++    await runCareTouchOrders(db); await runCareTouchOrders(db);
++    expect(jobs[0].status).toBe('uncertain'); expect(mocks.send).toHaveBeenCalledTimes(1);
++  });
++  it('does not send while disabled, unapproved, expired or in a different account', async () => {
++    const { db, jobs, setApproved } = database(); await enqueueCareTouchOrder(db, account, event());
++    vi.stubEnv('CARETOUCH_AUTOMATION_ENABLED', 'false'); await runCareTouchOrders(db);
++    vi.stubEnv('CARETOUCH_AUTOMATION_ENABLED', 'true'); setApproved(false); await runCareTouchOrders(db);
++    setApproved(true); jobs[0].account_id = 'other'; await runCareTouchOrders(db);
++    jobs[0].account_id = account; (jobs[0].payload as ReturnType<typeof event>).created_at = new Date(Date.now() - 7200000).toISOString();
++    await runCareTouchOrders(db); expect(jobs[0].status).toBe('expired'); expect(mocks.send).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/lib/caretouch/order-jobs.ts b/src/lib/caretouch/order-jobs.ts
+new file mode 100644
+index 0000000..8da8bf0
+--- /dev/null
++++ b/src/lib/caretouch/order-jobs.ts
+@@ -0,0 +1,91 @@
++import type { SupabaseClient } from '@supabase/supabase-js';
++import { resolveConversationByPhone } from '@/lib/whatsapp/resolve-conversation';
++import { sendMessageToConversation } from '@/lib/whatsapp/send-message';
++import { templateArguments, type CareTouchOrderEvent } from './order-event';
++
++export function careTouchSettings() {
++  const accountId = process.env.CARETOUCH_ACCOUNT_ID || '';
++  const template = process.env.CARETOUCH_ORDER_TEMPLATE || '';
++  const language = process.env.CARETOUCH_ORDER_TEMPLATE_LANGUAGE || 'ar';
++  const enabled = process.env.CARETOUCH_AUTOMATION_ENABLED === 'true' &&
++    /^[0-9a-f-]{36}$/i.test(accountId) && /^[a-z0-9_]{1,512}$/.test(template) &&
++    /^[a-z]{2,3}(?:_[A-Z]{2})?$/.test(language);
++  return { enabled, accountId, template, language };
++}
++
++export async function enqueueCareTouchOrder(db: SupabaseClient, accountId: string, order: CareTouchOrderEvent) {
++  const inserted = await db.from('caretouch_order_jobs')
++    .insert({ account_id: accountId, order_id: order.order_id, payload: order })
++    .select('order_id,status').single();
++  if (!inserted.error) return { ...inserted.data, duplicate: false };
++  if (inserted.error.code !== '23505') throw new Error('Order queue unavailable');
++  const existing = await db.from('caretouch_order_jobs').select('order_id,status,payload')
++    .eq('account_id', accountId).eq('order_id', order.order_id).single();
++  if (existing.error || !existing.data) throw new Error('Order queue unavailable');
++  // jsonb does not preserve key order. Compare the canonical DTO values explicitly.
++  const old = existing.data.payload as CareTouchOrderEvent;
++  if (old.customer.phone !== order.customer.phone || old.order_number !== order.order_number ||
++      old.total_millimes !== order.total_millimes || old.quantity !== order.quantity ||
++      old.created_at !== order.created_at || old.customer.name !== order.customer.name ||
++      old.whatsapp_opt_in.recorded_at !== order.whatsapp_opt_in.recorded_at) {
++    throw new Error('Order ID already has different contents');
++  }
++  return { order_id: order.order_id, status: existing.data.status, duplicate: true };
++}
++
++export async function runCareTouchOrders(db: SupabaseClient, limit = 10) {
++  const settings = careTouchSettings();
++  if (!settings.enabled) return { processed: 0, disabled: true };
++  // Never reclaim an in-flight send: Meta may have accepted it before a crash.
++  const stale = await db.from('caretouch_order_jobs').update({ status: 'uncertain', last_error: 'send_interrupted_review_required' })
++    .eq('account_id', settings.accountId).eq('status', 'processing')
++    .lt('updated_at', new Date(Date.now() - 300000).toISOString());
++  if (stale.error) throw new Error('Order queue unavailable');
++  const due = await db.from('caretouch_order_jobs').select('order_id,payload')
++    .eq('account_id', settings.accountId).eq('status', 'queued')
++    .order('created_at').limit(Math.max(1, Math.min(limit, 25)));
++  if (due.error) throw new Error('Order queue unavailable');
++  let processed = 0;
++  for (const job of due.data || []) {
++    const order = job.payload as CareTouchOrderEvent;
++    if (Date.now() - Date.parse(order.created_at) > 3600000) {
++      await db.from('caretouch_order_jobs').update({ status: 'expired', last_error: 'order_older_than_one_hour' })
++        .eq('account_id', settings.accountId).eq('order_id', job.order_id).eq('status', 'queued');
++      continue;
++    }
++    // Preflight errors leave the job queued for a later cron run. No send occurred.
++    const template = await db.from('message_templates').select('name,status,category,language,body_text,header_type,header_content,buttons')
++      .eq('account_id', settings.accountId).eq('name', settings.template).eq('language', settings.language).maybeSingle();
++    if (template.error || template.data?.status !== 'APPROVED' ||
++        String(template.data.category).toLowerCase() !== 'utility') continue;
++    const row = template.data;
++    const placeholders = [...String(row.body_text).matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map(m => Number(m[1]));
++    if (JSON.stringify([...new Set(placeholders)].sort()) !== '[1,2,3,4]' ||
++        (row.header_type && row.header_type !== 'text') || /\{\{/.test(row.header_content || '') ||
++        (Array.isArray(row.buttons) && row.buttons.length)) continue;
++    let conversation;
++    try {
++      conversation = await resolveConversationByPhone(db, settings.accountId, order.customer.phone, order.customer.name);
++    } catch { continue; }
++    const claimed = await db.from('caretouch_order_jobs').update({ status: 'processing', updated_at: new Date().toISOString() })
++      .eq('account_id', settings.accountId).eq('order_id', job.order_id).eq('status', 'queued').select('order_id');
++    if (claimed.error || !claimed.data?.length) continue;
++    try {
++      const sent = await sendMessageToConversation(db, settings.accountId, {
++        conversationId: conversation.conversationId, messageType: 'template',
++        templateName: settings.template, templateLanguage: settings.language,
++        templateParams: templateArguments(order),
++      });
++      const saved = await db.from('caretouch_order_jobs').update({ status: 'accepted', message_id: sent.messageId,
++        whatsapp_message_id: sent.whatsappMessageId, updated_at: new Date().toISOString(), last_error: null })
++        .eq('account_id', settings.accountId).eq('order_id', job.order_id).eq('status', 'processing');
++      if (saved.error) throw new Error('Receipt persistence failed');
++    } catch {
++      // Includes timeout and failure to save a Meta receipt. No blind re-send.
++      await db.from('caretouch_order_jobs').update({ status: 'uncertain', last_error: 'send_result_requires_review', updated_at: new Date().toISOString() })
++        .eq('account_id', settings.accountId).eq('order_id', job.order_id).eq('status', 'processing');
++    }
++    processed++;
++  }
++  return { processed, disabled: false };
++}
+diff --git a/supabase/migrations/075_caretouch_order_jobs.sql b/supabase/migrations/075_caretouch_order_jobs.sql
+new file mode 100644
+index 0000000..1bbd9f7
+--- /dev/null
++++ b/supabase/migrations/075_caretouch_order_jobs.sql
+@@ -0,0 +1,142 @@
++-- Dedicated transactional automation; no CRM order or courier data is modified.
++CREATE TABLE IF NOT EXISTS caretouch_order_jobs (
++  account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
++  order_id uuid NOT NULL,
++  payload jsonb NOT NULL,
++  status text NOT NULL DEFAULT 'queued'
++    CHECK (status IN ('queued','processing','accepted','failed','uncertain','expired')),
++  message_id uuid,
++  whatsapp_message_id text,
++  last_error text,
++  created_at timestamptz NOT NULL DEFAULT now(),
++  updated_at timestamptz NOT NULL DEFAULT now(),
++  PRIMARY KEY(account_id, order_id)
++);
++CREATE INDEX IF NOT EXISTS caretouch_order_jobs_queue
++  ON caretouch_order_jobs(account_id, created_at) WHERE status = 'queued';
++ALTER TABLE caretouch_order_jobs ENABLE ROW LEVEL SECURITY;
++DROP POLICY IF EXISTS caretouch_jobs_read ON caretouch_order_jobs;
++CREATE POLICY caretouch_jobs_read ON caretouch_order_jobs FOR SELECT
++  USING (is_account_member(account_id, 'admin'));
++-- Writes are service-role only. A unique order ID is reserved BEFORE Meta is called.
++
++-- Retain automation history when a member tries to abandon an old account.
++CREATE OR REPLACE FUNCTION public.redeem_invitation(
++  p_token_hash TEXT
++) RETURNS UUID
++LANGUAGE plpgsql
++SECURITY DEFINER
++SET search_path = public
++AS $$
++DECLARE
++  v_caller_id UUID := auth.uid();
++  v_inv account_invitations%ROWTYPE;
++  v_old_account_id UUID;
++  v_old_account_owner UUID;
++  v_has_other_members BOOLEAN;
++  v_has_data BOOLEAN;
++BEGIN
++  IF v_caller_id IS NULL THEN
++    RAISE EXCEPTION 'Unauthorized' USING ERRCODE = '42501';
++  END IF;
++
++  SELECT * INTO v_inv
++  FROM account_invitations
++  WHERE token_hash = p_token_hash
++  FOR UPDATE;
++
++  IF NOT FOUND THEN
++    RAISE EXCEPTION 'Invitation not found' USING ERRCODE = '22023';
++  END IF;
++  IF v_inv.accepted_at IS NOT NULL THEN
++    RAISE EXCEPTION 'Invitation has already been redeemed'
++      USING ERRCODE = '22023';
++  END IF;
++  IF v_inv.expires_at <= NOW() THEN
++    RAISE EXCEPTION 'Invitation has expired' USING ERRCODE = '22023';
++  END IF;
++
++  SELECT p.account_id, a.owner_user_id
++  INTO v_old_account_id, v_old_account_owner
++  FROM profiles p
++  JOIN accounts a ON a.id = p.account_id
++  WHERE p.user_id = v_caller_id
++  FOR UPDATE OF p, a;
++
++  IF v_old_account_id IS NULL THEN
++    RAISE EXCEPTION 'Caller has no profile' USING ERRCODE = '42501';
++  END IF;
++
++  IF v_old_account_id = v_inv.account_id THEN
++    RAISE EXCEPTION 'You are already a member of this account'
++      USING ERRCODE = '23505';
++  END IF;
++
++  IF v_old_account_owner <> v_caller_id THEN
++    RAISE EXCEPTION 'You are already in a shared account; sign up with a different email to join this one'
++      USING ERRCODE = '23505';
++  END IF;
++
++  SELECT EXISTS (
++    SELECT 1 FROM profiles
++    WHERE account_id = v_old_account_id
++      AND user_id <> v_caller_id
++  ) INTO v_has_other_members;
++
++  IF v_has_other_members THEN
++    RAISE EXCEPTION 'Your account has other members; remove them or transfer ownership before joining another account'
++      USING ERRCODE = '23505';
++  END IF;
++
++  SELECT EXISTS (
++    SELECT 1 FROM contacts WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM conversations WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM broadcasts WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM automations WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM automation_logs WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM automation_pending_executions WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM flows WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM flow_runs WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM pipelines WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM deals WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM message_templates WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM tags WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM custom_fields WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM contact_notes WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM whatsapp_config WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM api_keys WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM webhook_endpoints WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM caretouch_order_jobs WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM quick_replies WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM notifications WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM ai_configs WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM ai_knowledge_documents WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM ai_knowledge_chunks WHERE account_id = v_old_account_id
++    UNION ALL SELECT 1 FROM ai_usage_log WHERE account_id = v_old_account_id
++    LIMIT 1
++  ) INTO v_has_data;
++
++  IF v_has_data THEN
++    RAISE EXCEPTION 'Your account already contains data; sign up with a different email to join this one'
++      USING ERRCODE = '23505';
++  END IF;
++
++  UPDATE profiles
++  SET account_id = v_inv.account_id,
++      account_role = v_inv.role
++  WHERE user_id = v_caller_id;
++
++  UPDATE account_invitations
++  SET accepted_at = NOW(),
++      accepted_by_user_id = v_caller_id
++  WHERE id = v_inv.id;
++
++  DELETE FROM accounts WHERE id = v_old_account_id;
++
++  RETURN v_inv.account_id;
++END;
++$$;
++
++ALTER FUNCTION public.redeem_invitation(TEXT) OWNER TO postgres;
++REVOKE ALL ON FUNCTION public.redeem_invitation(TEXT) FROM PUBLIC;
++GRANT EXECUTE ON FUNCTION public.redeem_invitation(TEXT) TO authenticated;
